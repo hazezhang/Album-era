@@ -10,6 +10,11 @@ export default function Home() {
     <ImageBouquetDemo />
     <StudyCollection />
     <section className="take-home" id="receipt"><div><p className="eyebrow">06 / TAKE A PIECE HOME</p><h2>A small record<br />of the translation.</h2><p>The material study includes a browser printable receipt. Future editions can carry the source, bouquet and its interpretation together.</p><a className="action-button" href={`${base}/material-study#exhibition-receipt`}>Explore the receipt ↗</a></div><div className="receipt-art"><span>ALBUM / BOUQUET</span><div>✳</div><p>AN INTERPRETATION,<br />NOT A DEFINITION.</p><small>PROTOTYPE / PREVIEW</small></div></section>
-    <footer className="editorial-footer"><span>ALBUM / BOUQUET</span><span>Different sources. One language of flowers.</span><a href="#translation">Back to studio ↑</a></footer>
+    <footer className="editorial-footer">
+      <span>ALBUM / BOUQUET</span>
+      <span>Different sources. One language of flowers.</span>
+      <a className="footer-contact" href="mailto:ziyuzhang@cuhk.edu.cn">ziyuzhang@cuhk.edu.cn</a>
+      <a href="#translation">Back to studio ↑</a>
+    </footer>
   </main>;
 }
