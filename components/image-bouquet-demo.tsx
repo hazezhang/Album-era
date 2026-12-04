@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import { IMAGE_TYPES, MAX_IMAGE_BYTES, type GenerationFailure, type GenerationResult } from "@/lib/generation-contract";
+import { GENERATION_REQUEST_TIMEOUT_MS, IMAGE_TYPES, MAX_IMAGE_BYTES, type GenerationFailure, type GenerationResult } from "@/lib/generation-contract";
 import { sourceLabel, type SourceType } from "@/lib/source-types";
 import SourceSelector from "./source-selector";
 import VisualReadingPanel from "./visual-reading-panel";
@@ -49,7 +49,7 @@ export default function ImageBouquetDemo({ initialSource = "portrait" }: { initi
     if (!file || !previewReady || busy || retryAfter > 0 || source === "materials") return;
     setBusy(true); setElapsed(0); setFailure(null); setResult(null); setDisplayed(false);
     const controller = new AbortController(); activeRequest.current = controller;
-    const timer = setTimeout(() => controller.abort(), 120000);
+    const timer = setTimeout(() => controller.abort(), GENERATION_REQUEST_TIMEOUT_MS);
     try {
       const form = new FormData(); form.append("image", file);
       const response = await fetch(endpoint, { method: "POST", body: form, signal: controller.signal });
@@ -67,7 +67,13 @@ export default function ImageBouquetDemo({ initialSource = "portrait" }: { initi
       setResult(data); // Completion requires the browser image's onLoad event.
     } catch (error) {
       setBusy(false); const typed = error as Partial<GenerationFailure>;
-      setFailure(typed.code ? typed as GenerationFailure : { requestId: "", stage: "backend", code: controller.signal.aborted ? "CLIENT_TIMEOUT" : "NETWORK_ERROR", error: controller.signal.aborted ? "Generation exceeded two minutes. Please retry." : "The generation server could not be reached. Check your connection and retry.", retryable: true });
+      setFailure(typed.code ? typed as GenerationFailure : {
+        requestId: "",
+        stage: "backend",
+        code: controller.signal.aborted ? "CLIENT_TIMEOUT" : "NETWORK_ERROR",
+        error: controller.signal.aborted ? "Generation timed out. Please retry." : "The generation server could not be reached. Check your connection and retry.",
+        retryable: true,
+      });
     } finally { clearTimeout(timer); if (activeRequest.current === controller) activeRequest.current = null; }
   }
 
@@ -86,7 +92,7 @@ export default function ImageBouquetDemo({ initialSource = "portrait" }: { initi
         </div>}
       </section>
       <div className="workspace-reading"><VisualReadingPanel description={result?.interpretation.description} pending={busy && !result} />
-        {busy && <p role="status" className="workspace-status">{result ? "Loading generated image…" : "Requesting visual reading and bouquet generation…"} {elapsed}s elapsed. This may take up to two minutes.</p>}
+        {busy && <p role="status" className="workspace-status">{result ? "Loading generated image…" : "Requesting visual reading and bouquet generation…"} {elapsed}s elapsed.</p>}
         {failure && <div role="alert" className="workspace-error"><strong>{labels[failure.stage] ?? "Server"} error</strong><p>{failure.error}</p><small>{failure.code}{failure.requestId ? ` · Reference ${failure.requestId}` : ""}</small></div>}
       </div>
     </div>

@@ -30,7 +30,7 @@ if (args.includes("--real")) {
     const form = new FormData(); form.append("image", new Blob([bytes], { type: "image/webp" }), name);
     const start = Date.now();
     try {
-      const response = await fetch(new URL("/api/generate", site), { method: "POST", headers: { Origin: site.origin }, body: form, signal: AbortSignal.timeout(125000) });
+      const response = await fetch(new URL("/api/generate", site), { method: "POST", headers: { Origin: site.origin }, body: form, signal: AbortSignal.timeout(175000) });
       const result = await response.json();
       const match = typeof result.imageDataUrl === "string" && result.imageDataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+=*)$/);
       const run = { input: name, inputSha256: createHash("sha256").update(bytes).digest("hex"), status: response.status, milliseconds: Date.now() - start, requestId: result.requestId, timings: result.timings, code: result.code, stage: result.stage, error: result.error, browserVerified: false, passed: response.ok && !!match };

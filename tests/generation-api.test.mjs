@@ -43,6 +43,66 @@ test("valid upload invokes real protocol shapes and returns browser-ready image 
   assert.deepEqual(body.interpretation, interpretation); assert.ok(body.requestId); assert.equal(typeof body.timings.totalMs, "number");
 });
 
+test("DeepSeek interprets the reference and verifies the text-to-image bouquet", async () => {
+  const calls = [];
+  const reference = `data:image/png;base64,${png.toString("base64")}`;
+  const imageUrl = "https://images.example/bouquet.png";
+  const config = { ...env, DEEPSEEK_API_KEY: "vision-key", SILICONFLOW_API_KEY: "render-key" };
+  const { response, body } = await run(async (url, init) => {
+    calls.push(url);
+    if (url === "https://api.deepseek.com/responses") {
+      const payload = JSON.parse(init.body);
+      assert.equal(init.headers.Authorization, "Bearer vision-key");
+      assert.equal(payload.model, "deepseek-flash");
+      assert.equal(payload.input[0].content[1].image_url, reference);
+      assert.equal(payload.text.format.type, "json_object");
+      assert.equal(payload.reasoning.effort, "none");
+      if (calls.length > 1) {
+        assert.match(payload.input[0].content[0].text, /dress, garment, mannequin/);
+        return vision(JSON.stringify({ isBouquet: true }));
+      }
+      return vision();
+    }
+    if (url === "https://api.siliconflow.cn/v1/images/generations") {
+      const payload = JSON.parse(init.body);
+      assert.equal(init.headers.Authorization, "Bearer render-key");
+      assert.equal(payload.model, "Kwai-Kolors/Kolors");
+      assert.equal(payload.image, undefined);
+      assert.match(payload.prompt, /A provisional bouquet\./);
+      assert.match(payload.prompt, /flower heads.*stems/);
+      assert.match(payload.negative_prompt, /dress, gown/);
+      assert.equal(payload.image_size, "1024x1024");
+      return Response.json({ images: [{ url: imageUrl }] });
+    }
+    assert.equal(url, imageUrl);
+    assert.equal(init.headers, undefined);
+    return new Response(png);
+  }, upload(), config);
+  assert.equal(response.status, 200);
+  assert.deepEqual(calls, ["https://api.deepseek.com/responses", "https://api.siliconflow.cn/v1/images/generations", imageUrl, "https://api.deepseek.com/responses"]);
+  assert.equal(body.imageDataUrl, reference);
+});
+
+test("a generated garment cannot be returned as a successful bouquet", async () => {
+  let visionCalls = 0;
+  const { response, body } = await run(async url => {
+    if (url.endsWith("/responses")) return ++visionCalls === 1 ? vision() : vision('{"isBouquet":false}');
+    if (url.endsWith("/images/generations")) return Response.json({images:[{url:"https://images.example/output.png"}]});
+    return new Response(png);
+  }, upload(), { DEEPSEEK_API_KEY: "vision-key", SILICONFLOW_API_KEY: "render-key" });
+  assert.equal(response.status, 502);
+  assert.equal(body.code, "IMAGE_NOT_BOUQUET");
+  assert.equal(body.imageDataUrl, undefined);
+});
+
+test("incomplete provider migration fails before calling either API", async () => {
+  for (const config of [{ ...env, DEEPSEEK_API_KEY: "vision-key" }, { ...env, SILICONFLOW_API_KEY: "render-key" }]) {
+    const { response, body } = await run(() => assert.fail("provider called"), upload(), config);
+    assert.equal(response.status, 503);
+    assert.equal(body.code, "NOT_CONFIGURED");
+  }
+});
+
 test("upload errors are distinct and never call the provider", async () => {
   const files = [
     [null, "IMAGE_REQUIRED", 400],
@@ -94,9 +154,23 @@ test("URL image output is downloaded without forwarding credentials", async () =
   const result = await run(async (url, init) => {
     if (url.endsWith("/responses")) return vision();
     if (url.endsWith("/images/edits")) return Response.json({data:[{url:"https://images.example/output.png"}]});
-    assert.equal(url, "https://images.example/output.png"); assert.equal(init.headers, undefined); return new Response(png);
+    assert.equal(url, "https://images.example/output.png"); assert.equal(init.headers, undefined);
+    assert.equal(init.redirect, "manual");
+    return new Response(png);
   });
   assert.equal(result.response.status, 200); assert.match(result.body.imageDataUrl, /^data:image\/png/);
+});
+
+test("redirects from the image host are rejected", async () => {
+  const result = await run(async (url, init) => {
+    if (url.endsWith("/responses")) return vision();
+    if (url.endsWith("/images/edits")) return Response.json({data:[{url:"https://images.example/output.png"}]});
+    assert.equal(init.redirect, "manual");
+    return Response.redirect("https://elsewhere.example/output.png");
+  });
+  assert.equal(result.response.status, 502);
+  assert.equal(result.body.code, "IMAGE_DOWNLOAD_FAILED");
+  assert.equal(result.body.upstreamStatus, 302);
 });
 
 test("each provider phase has an explicit deadline", async () => {

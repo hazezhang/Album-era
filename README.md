@@ -18,10 +18,16 @@ When QA returns a hard reject, the browser calls render and QA once more. JPEG, 
 
 Runtime art direction lives in [`docs/BOUQUET_AESTHETIC_RUNTIME.md`](docs/BOUQUET_AESTHETIC_RUNTIME.md). Historical cases, material references and production notes remain in [`docs/BOUQUET_DESIGN_REFERENCE.md`](docs/BOUQUET_DESIGN_REFERENCE.md) and are not injected into normal generation requests. The executable prompt builders and QA contract live in `worker/aesthetic-runtime.ts`.
 
-Production runtime variables:
+DeepSeek `deepseek-flash` handles source-image analysis and visual QA. SiliconFlow
+`Kwai-Kolors/Kolors` renders the bouquet from the botanical design prompt. The
+source image is sent to DeepSeek for analysis. The Worker downloads the result
+and uses DeepSeek to check that it shows a bouquet on the main upload flow.
 
-- `OPENAI_API_KEY` (secret, required)
-- `OPENAI_VISION_MODEL` (optional; defaults to `gpt-5.4-mini`)
+For local development, copy [`.env.example`](.env.example) to `.dev.vars` and fill
+in `DEEPSEEK_API_KEY` and `SILICONFLOW_API_KEY`, then run `npm run dev`. For
+production, add the same two names as runtime secrets on the Cloudflare Worker
+that serves the API. A separate GitHub Pages frontend uses that Worker for
+generation. Keep the keys out of `NEXT_PUBLIC_*` variables.
 
 For a separately hosted static frontend, build with `NEXT_PUBLIC_GENERATION_API_URL` set to the absolute Worker endpoint. The endpoint currently allows the GitHub Pages origin and local development origins through CORS.
 
@@ -119,10 +125,10 @@ The timeout defaults can be overridden for a controlled canary with `SITES_INSTA
 - [vinext Documentation](https://github.com/cloudflare/vinext)
 - [Drizzle D1 Guide](https://orm.drizzle.team/docs/get-started/d1-new)
 
-## OpenAI-compatible gateway
+## Existing OpenAI-compatible deployments
 
-All analysis, rendering and visual QA requests use server-side `OPENAI_BASE_URL`
-(default `https://api.openai.com/v1`). For the Zendure gateway, set:
+Deployments with neither of the new secret bindings can continue to use the
+OpenAI-compatible gateway. For the Zendure gateway, set:
 
 - `OPENAI_BASE_URL`: `https://llmgateway.zendure.tech/litellm/v1`
 - `OPENAI_API_KEY`: a gateway-issued key, stored as a runtime secret

@@ -1,7 +1,17 @@
 /** Cloudflare Worker entry point for the vinext-starter template. */
 import { handleImageOptimization, DEFAULT_DEVICE_SIZES, DEFAULT_IMAGE_SIZES } from "vinext/server/image-optimization";
 import handler from "vinext/server/app-router-entry";
-import { handleGeneration, type GenerationEnv } from "./generation";
+import { IMAGE_GENERATION_TIMEOUT_MS, VISION_TIMEOUT_MS } from "../lib/generation-contract";
+import {
+  fileDataUrl,
+  handleGeneration,
+  imageProvider,
+  requestImage,
+  requestVision,
+  timed,
+  visionProvider,
+  type GenerationEnv,
+} from "./generation";
 import {
   buildAnalysisPrompt,
   buildGenerationPrompt,
@@ -14,10 +24,6 @@ import {
 interface Env extends GenerationEnv {
   ASSETS: Fetcher;
   DB: D1Database;
-  OPENAI_API_KEY?: string;
-  OPENAI_BASE_URL?: string;
-  OPENAI_IMAGE_MODEL?: string;
-  OPENAI_VISION_MODEL?: string;
   IMAGES: {
     input(stream: ReadableStream): {
       transform(options: Record<string, unknown>): {
@@ -41,15 +47,6 @@ const DEV_ORIGINS = import.meta.env.DEV
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
 const generationRequests = new Map<string, number[]>();
 
-function apiBaseUrl(env: Env) {
-  const baseUrl = (env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1").replace(/\/+$/, "");
-  const url = new URL(baseUrl);
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash) {
-    throw new Error("OPENAI_BASE_URL must be an HTTPS API base URL without credentials, query or fragment.");
-  }
-  return baseUrl;
-}
-
 function isAllowedOrigin(request: Request) {
   const origin = request.headers.get("Origin") ?? "";
   return ALLOWED_ORIGINS.has(origin) || DEV_ORIGINS.has(origin);
@@ -68,35 +65,6 @@ function corsHeaders(request: Request) {
 
 function jsonResponse(request: Request, value: unknown, status = 200) {
   return Response.json(value, { status, headers: corsHeaders(request) });
-}
-
-type VisionResponse = {
-  status?: string;
-  incomplete_details?: { reason?: string };
-  output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
-};
-
-function responseText(payload: VisionResponse) {
-  if (payload.status === "incomplete") {
-    const reason = payload.incomplete_details?.reason;
-    throw new Error(reason === "max_output_tokens"
-      ? "Vision analysis exceeded its output budget. Please try again."
-      : "Vision model returned an incomplete response. Please try again.");
-  }
-  const text = (payload.output ?? []).flatMap(item => item.content ?? [])
-    .filter(content => content.type === "output_text" && content.text)
-    .map(content => content.text).join("");
-  if (!text) throw new Error("Vision model returned no analysis text.");
-  return text;
-}
-
-async function fileDataUrl(image: File) {
-  const encoded = await image.arrayBuffer().then((buffer) => {
-    const bytes = new Uint8Array(buffer); let binary = "";
-    for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
-    return btoa(binary);
-  });
-  return `data:${image.type};base64,${encoded}`;
 }
 
 function cleanAnalysis(value: unknown): BouquetAnalysis {
@@ -158,45 +126,6 @@ function cleanAnalysis(value: unknown): BouquetAnalysis {
   };
 }
 
-async function analyseReference(image: File, mode: BouquetMode, apiKey: string, model: string, baseUrl: string) {
-  const prompt = buildAnalysisPrompt(mode);
-  const imageUrl = await fileDataUrl(image);
-  const response = await fetch(`${baseUrl}/responses`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      input: [{ role: "user", content: [{ type: "input_text", text: prompt }, { type: "input_image", image_url: imageUrl, detail: "high" }] }],
-      max_output_tokens: 4000,
-      text: { format: { type: "json_object" } },
-      ...(/^gpt-[56](?:[.-]|$)/i.test(model) ? { reasoning: { effort: "low" } } : {}),
-    }),
-  });
-  if (!response.ok) throw new Error(`Vision analysis failed (${response.status}).`);
-  const payload = await response.json() as VisionResponse;
-  const rawText = responseText(payload).replace(/^```json\s*/i, "").replace(/\s*```$/, "");
-  return cleanAnalysis(JSON.parse(rawText));
-}
-
-async function generateBouquet(image: File, mode: BouquetMode, analysis: BouquetAnalysis, apiKey: string, baseUrl: string, imageModel: string, revisionReasons: string[] = []) {
-  const form = new FormData();
-  form.append("model", imageModel);
-  form.append("image[]", image, image.name || "reference.png");
-  form.append("size", "1024x1024");
-  form.append("quality", "medium");
-  form.append("output_format", "jpeg");
-  form.append("output_compression", "88");
-  form.append("prompt", buildGenerationPrompt(mode, analysis, revisionReasons));
-  const response = await fetch(`${baseUrl}/images/edits`, {
-    method: "POST", headers: { Authorization: `Bearer ${apiKey}` }, body: form,
-  });
-  if (!response.ok) throw new Error(`Bouquet generation failed (${response.status}).`);
-  const payload = await response.json() as { data?: Array<{ b64_json?: string }> };
-  const base64 = payload.data?.[0]?.b64_json;
-  if (!base64) throw new Error("Image model returned no image.");
-  return `data:image/jpeg;base64,${base64}`;
-}
-
 function cleanQa(value: unknown): BouquetQa {
   if (!value || typeof value !== "object") throw new Error("Visual QA returned invalid JSON.");
   const raw = value as Record<string, unknown>;
@@ -219,36 +148,18 @@ function cleanQa(value: unknown): BouquetQa {
   };
 }
 
-async function evaluateBouquet(reference: File, candidateDataUrl: string, analysis: BouquetAnalysis, apiKey: string, model: string, baseUrl: string) {
-  const referenceDataUrl = await fileDataUrl(reference);
-  const response = await fetch(`${baseUrl}/responses`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      input: [{ role: "user", content: [
-        { type: "input_text", text: buildQaPrompt(analysis) },
-        { type: "input_text", text: "IMAGE 1 — REFERENCE" },
-        { type: "input_image", image_url: referenceDataUrl, detail: "high" },
-        { type: "input_text", text: "IMAGE 2 — GENERATED BOUQUET" },
-        { type: "input_image", image_url: candidateDataUrl, detail: "high" },
-      ] }],
-      max_output_tokens: 2500,
-      text: { format: { type: "json_object" } },
-      ...(/^gpt-[56](?:[.-]|$)/i.test(model) ? { reasoning: { effort: "low" } } : {}),
-    }),
-  });
-  if (!response.ok) throw new Error(`Visual QA failed (${response.status}).`);
-  const payload = await response.json() as VisionResponse;
-  const rawText = responseText(payload).replace(/^```json\s*/i, "").replace(/\s*```$/, "");
-  return cleanQa(JSON.parse(rawText));
-}
-
-function apiGuard(request: Request, env: Env, bucket: string, maxRequests: number) {
+function authorizeApiRequest<T>(request: Request, resolveProvider: () => T, bucket: string, maxRequests: number): T | Response {
   if (!isAllowedOrigin(request)) return jsonResponse(request, { error: "Origin not allowed." }, 403);
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request) });
   if (request.method !== "POST") return jsonResponse(request, { error: "Method not allowed." }, 405);
-  if (!env.OPENAI_API_KEY) return jsonResponse(request, { error: "Generation service is not configured.", code: "NOT_CONFIGURED" }, 503);
+  let provider: T;
+  try { provider = resolveProvider(); }
+  catch (error) {
+    return jsonResponse(request, {
+      error: error instanceof Error ? error.message : "Generation service is not configured.",
+      code: error && typeof error === "object" && "code" in error ? error.code : "NOT_CONFIGURED",
+    }, 503);
+  }
   const now = Date.now();
   const clientId = `${request.headers.get("CF-Connecting-IP") ?? "unknown"}:${bucket}`;
   const recentRequests = (generationRequests.get(clientId) ?? []).filter((timestamp) => now - timestamp < RATE_LIMIT_WINDOW_MS);
@@ -257,7 +168,7 @@ function apiGuard(request: Request, env: Env, bucket: string, maxRequests: numbe
   }
   recentRequests.push(now);
   generationRequests.set(clientId, recentRequests);
-  return null;
+  return provider;
 }
 
 function imageFromForm(form: FormData, key = "image") {
@@ -274,14 +185,18 @@ function analysisFromForm(form: FormData) {
 }
 
 async function handleAnalyse(request: Request, env: Env) {
-  const blocked = apiGuard(request, env, "analyse", 3);
-  if (blocked) return blocked;
+  const provider = authorizeApiRequest(request, () => visionProvider(env), "analyse", 3);
+  if (provider instanceof Response) return provider;
   try {
     const form = await request.formData();
     const image = imageFromForm(form);
     const mode = form.get("mode") === "preserved" ? "preserved" : "fresh";
-    const visionModel = env.OPENAI_VISION_MODEL ?? "gpt-5.4-mini";
-    const analysis = await analyseReference(image, mode, env.OPENAI_API_KEY, visionModel, apiBaseUrl(env));
+    const imageUrl = await fileDataUrl(image);
+    const result = await timed("vision", VISION_TIMEOUT_MS, signal => requestVision(provider, [
+      { type: "input_text", text: buildAnalysisPrompt(mode) },
+      { type: "input_image", image_url: imageUrl, detail: "high" },
+    ], 4000, signal), request.signal);
+    const analysis = cleanAnalysis(result);
     return jsonResponse(request, { analysis });
   } catch (error) {
     console.error("bouquet_analysis_failed", error);
@@ -290,8 +205,8 @@ async function handleAnalyse(request: Request, env: Env) {
 }
 
 async function handleRender(request: Request, env: Env) {
-  const blocked = apiGuard(request, env, "render", 6);
-  if (blocked) return blocked;
+  const provider = authorizeApiRequest(request, () => imageProvider(env), "render", 6);
+  if (provider instanceof Response) return provider;
   try {
     const form = await request.formData();
     const image = imageFromForm(form);
@@ -301,7 +216,9 @@ async function handleRender(request: Request, env: Env) {
     const revisionReasons = typeof revisionReasonsRaw === "string"
       ? (JSON.parse(revisionReasonsRaw) as unknown[]).filter((item): item is string => typeof item === "string").slice(0, 5)
       : [];
-    const imageDataUrl = await generateBouquet(image, mode, analysis, env.OPENAI_API_KEY, apiBaseUrl(env), env.OPENAI_IMAGE_MODEL?.trim() || "gpt-image-2", revisionReasons);
+    const prompt = buildGenerationPrompt(mode, analysis, revisionReasons);
+    const imageDataUrl = await timed("generation", IMAGE_GENERATION_TIMEOUT_MS, signal =>
+      requestImage(provider, image, prompt, signal, { compression: "88" }), request.signal);
     return jsonResponse(request, { imageDataUrl });
   } catch (error) {
     console.error("bouquet_render_failed", error);
@@ -310,15 +227,22 @@ async function handleRender(request: Request, env: Env) {
 }
 
 async function handleQa(request: Request, env: Env) {
-  const blocked = apiGuard(request, env, "qa", 6);
-  if (blocked) return blocked;
+  const provider = authorizeApiRequest(request, () => visionProvider(env), "qa", 6);
+  if (provider instanceof Response) return provider;
   try {
     const form = await request.formData();
     const reference = imageFromForm(form);
     const candidate = imageFromForm(form, "candidate");
     const analysis = analysisFromForm(form);
-    const visionModel = env.OPENAI_VISION_MODEL ?? "gpt-5.4-mini";
-    const qa = await evaluateBouquet(reference, await fileDataUrl(candidate), analysis, env.OPENAI_API_KEY, visionModel, apiBaseUrl(env));
+    const [referenceUrl, candidateUrl] = await Promise.all([fileDataUrl(reference), fileDataUrl(candidate)]);
+    const result = await timed("vision", VISION_TIMEOUT_MS, signal => requestVision(provider, [
+      { type: "input_text", text: buildQaPrompt(analysis) },
+      { type: "input_text", text: "IMAGE 1 — REFERENCE" },
+      { type: "input_image", image_url: referenceUrl, detail: "high" },
+      { type: "input_text", text: "IMAGE 2 — GENERATED BOUQUET" },
+      { type: "input_image", image_url: candidateUrl, detail: "high" },
+    ], 2500, signal), request.signal);
+    const qa = cleanQa(result);
     return jsonResponse(request, { qa });
   } catch (error) {
     console.error("bouquet_visual_qa_failed", error);

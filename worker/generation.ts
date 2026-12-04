@@ -1,7 +1,9 @@
-import { IMAGE_TYPES, MAX_IMAGE_BYTES, type GenerationStage, type Interpretation } from "../lib/generation-contract";
-import { generationPrompt, PROVISIONAL_IMAGE_PROMPT, PROVISIONAL_VISION_PROMPT } from "./generation-prompts";
+import { BOUQUET_CHECK_TIMEOUT_MS, IMAGE_GENERATION_TIMEOUT_MS, IMAGE_TYPES, MAX_IMAGE_BYTES, VISION_TIMEOUT_MS, type GenerationStage, type Interpretation } from "../lib/generation-contract";
+import { BOUQUET_CHECK_PROMPT, BOUQUET_NEGATIVE_PROMPT, BOUQUET_SUBJECT, generationPrompt, PROVISIONAL_IMAGE_PROMPT, PROVISIONAL_VISION_PROMPT } from "./generation-prompts";
 
 export interface GenerationEnv {
+  DEEPSEEK_API_KEY?: string;
+  SILICONFLOW_API_KEY?: string;
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
   OPENAI_VISION_MODEL?: string;
@@ -24,6 +26,33 @@ const DEVELOPMENT_ORIGINS = new Set(["http://terminal.local:4173", "http://local
 
 class Failure extends Error {
   constructor(public code: string, public stage: GenerationStage, message: string, public status = 502, public retryable = false, public upstreamStatus?: number, public retryAfterSeconds?: number) { super(message); }
+}
+
+function requireKey(value?: string) {
+  const key = value?.trim();
+  if (!key) throw new Failure("NOT_CONFIGURED", "backend", "The generation service has not been configured.", 503);
+  return key;
+}
+
+function usesNewProviders(env: GenerationEnv) {
+  return env.DEEPSEEK_API_KEY !== undefined || env.SILICONFLOW_API_KEY !== undefined;
+}
+
+export function visionProvider(env: GenerationEnv) {
+  if (usesNewProviders(env)) {
+    return { key: requireKey(env.DEEPSEEK_API_KEY), base: "https://api.deepseek.com", model: "deepseek-flash", reasoningEffort: "none" };
+  }
+  const key = requireKey(env.OPENAI_API_KEY);
+  const model = env.OPENAI_VISION_MODEL?.trim() || "gpt-5.4-mini";
+  return { key, base: providerBase(env.OPENAI_BASE_URL), model, reasoningEffort: /^gpt-[56](?:[.-]|$)/i.test(model) ? "low" : undefined };
+}
+
+export function imageProvider(env: GenerationEnv) {
+  if (usesNewProviders(env)) {
+    return { kind: "siliconflow" as const, key: requireKey(env.SILICONFLOW_API_KEY), base: "https://api.siliconflow.cn/v1", model: "Kwai-Kolors/Kolors" };
+  }
+  const key = requireKey(env.OPENAI_IMAGE_API_KEY?.trim() || env.OPENAI_API_KEY);
+  return { kind: "gateway" as const, key, base: providerBase(env.OPENAI_IMAGE_BASE_URL ?? env.OPENAI_BASE_URL), model: env.OPENAI_IMAGE_MODEL?.trim() || "gpt-image-2" };
 }
 
 export function providerBase(value?: string) {
@@ -63,6 +92,10 @@ function base64(bytes: Uint8Array) {
   return btoa(value);
 }
 
+export async function fileDataUrl(image: File) {
+  return `data:${image.type};base64,${base64(new Uint8Array(await image.arrayBuffer()))}`;
+}
+
 export function parseInterpretation(value: unknown): Interpretation {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Failure("VISION_INVALID_RESPONSE", "vision", "The vision model returned an invalid interpretation.", 502, true);
   const raw = value as Record<string, unknown>;
@@ -71,15 +104,41 @@ export function parseInterpretation(value: unknown): Interpretation {
   return { description: raw.description.trim(), generationPrompt: raw.generationPrompt.trim(), metadata: (raw.metadata ?? {}) as Record<string, unknown> };
 }
 
-export function parseVision(payload: unknown) {
+function readVisionJson(payload: unknown): unknown {
   const data = payload as { status?: string; output?: Array<{ content?: Array<{ type?: string; text?: string }> }> };
   if (!data || data.status === "incomplete" || data.status === "failed") throw new Failure("VISION_INCOMPLETE", "vision", "The vision model did not complete its response. Please retry.", 502, true);
   if (data.output !== undefined && !Array.isArray(data.output)) throw new Failure("VISION_INVALID_RESPONSE", "vision", "The vision provider returned an invalid output structure.", 502, true);
   const text = (data.output ?? []).flatMap(item => item && Array.isArray(item.content) ? item.content : [])
     .filter(item => item && item.type === "output_text" && typeof item.text === "string")
     .map(item => item.text).join("").trim();
-  try { return parseInterpretation(JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, ""))); }
-  catch (error) { if (error instanceof Failure) throw error; throw new Failure("VISION_INVALID_JSON", "vision", "The vision model returned malformed JSON. Please retry.", 502, true); }
+  try { return JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "")); }
+  catch { throw new Failure("VISION_INVALID_JSON", "vision", "The vision model returned malformed JSON. Please retry.", 502, true); }
+}
+
+export function parseVision(payload: unknown) {
+  return parseInterpretation(readVisionJson(payload));
+}
+
+type VisionPart = { type: "input_text"; text: string } | { type: "input_image"; image_url: string; detail: "auto" | "high" };
+
+export async function requestVision(
+  provider: ReturnType<typeof visionProvider>, content: VisionPart[], maxOutputTokens: number,
+  signal: AbortSignal, fetcher: Fetcher = fetch,
+) {
+  const { key, base, model, reasoningEffort } = provider;
+  const payload = await upstreamJson(fetcher, `${base}/responses`, {
+    method: "POST",
+    signal,
+    headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model,
+      input: [{ role: "user", content }],
+      text: { format: { type: "json_object" } },
+      max_output_tokens: maxOutputTokens,
+      ...(reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
+    }),
+  }, "vision", 64 * 1024);
+  return readVisionJson(payload);
 }
 
 async function upstreamJson(fetcher: Fetcher, url: string, init: RequestInit, stage: GenerationStage, maximum: number) {
@@ -96,7 +155,7 @@ async function upstreamJson(fetcher: Fetcher, url: string, init: RequestInit, st
   catch (error) { if (error instanceof Failure) throw error; throw new Failure("PROVIDER_INVALID_JSON", stage, "The AI provider returned an invalid response.", 502, true); }
 }
 
-async function timed<T>(stage: GenerationStage, milliseconds: number, task: (signal: AbortSignal) => Promise<T>, parentSignal: AbortSignal) {
+export async function timed<T>(stage: GenerationStage, milliseconds: number, task: (signal: AbortSignal) => Promise<T>, parentSignal: AbortSignal) {
   const controller = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
   const cancel = () => controller.abort(); parentSignal.addEventListener("abort", cancel, { once: true });
   if (parentSignal.aborted) controller.abort();
@@ -117,6 +176,58 @@ export function parseBase64Image(value: unknown) {
   const mime = imageMime(bytes);
   if (!mime) throw new Failure("IMAGE_INVALID_DATA", "generation", "The provider response does not contain a supported image.", 502, true);
   return `data:${mime};base64,${value}`;
+}
+
+export async function requestImage(
+  provider: ReturnType<typeof imageProvider>, image: File, prompt: string, signal: AbortSignal,
+  { fetcher = fetch, compression }: { fetcher?: Fetcher; compression?: string } = {},
+) {
+  const { kind, base, key, model } = provider;
+  const headers = { Authorization: `Bearer ${key}` };
+  let result: { b64_json?: string; url?: string } | undefined;
+  if (kind === "siliconflow") {
+    const payload = await upstreamJson(fetcher, `${base}/images/generations`, {
+      method: "POST", signal,
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        prompt: `${BOUQUET_SUBJECT}\n${prompt}`,
+        negative_prompt: BOUQUET_NEGATIVE_PROMPT,
+        image_size: "1024x1024",
+      }),
+    }, "generation", 64 * 1024) as { images?: Array<{ url?: string }> };
+    result = payload?.images?.[0];
+  } else {
+    const upload = new FormData();
+    upload.append("model", model);
+    upload.append("image[]", image);
+    upload.append("prompt", prompt);
+    upload.append("size", "1024x1024");
+    upload.append("quality", "medium");
+    upload.append("output_format", "jpeg");
+    if (compression) upload.append("output_compression", compression);
+    const payload = await upstreamJson(fetcher, `${base}/images/edits`, {
+      method: "POST", signal, headers, body: upload,
+    }, "generation", MAX_OUTPUT_BYTES * 1.4) as { data?: Array<{ b64_json?: string; url?: string }> };
+    result = payload?.data?.[0];
+  }
+  if (result?.b64_json) return parseBase64Image(result.b64_json);
+  if (!result?.url) throw new Failure("IMAGE_MISSING", "generation", "The image provider returned no image. Please retry.", 502, true);
+  let url: URL;
+  try { url = new URL(result.url); }
+  catch { throw new Failure("IMAGE_INVALID_URL", "generation", "The provider returned an invalid image address."); }
+  if (url.protocol !== "https:" || url.username || url.password || /^(localhost|127\.|\[|0\.|10\.|192\.168\.|169\.254\.)/i.test(url.hostname)) {
+    throw new Failure("IMAGE_INVALID_URL", "generation", "The provider returned an unsupported image address.");
+  }
+  let response: Response;
+  try {
+    response = await fetcher(url.href, { signal, redirect: "manual" });
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new Failure("IMAGE_DOWNLOAD_FAILED", "generation", "The generated image could not be retrieved. Please retry.", 502, true);
+  }
+  if (!response.ok) throw new Failure("IMAGE_DOWNLOAD_FAILED", "generation", "The generated image could not be retrieved.", 502, true, response.status);
+  return parseBase64Image(base64(await limitedBytes(response.body, MAX_OUTPUT_BYTES, "generation")));
 }
 
 export async function handleGeneration(request: Request, env: GenerationEnv, options: Options = {}) {
@@ -144,11 +255,8 @@ export async function handleGeneration(request: Request, env: GenerationEnv, opt
     if (image.size > MAX_IMAGE_BYTES) throw new Failure("IMAGE_TOO_LARGE", "upload", "Choose an image of 8 MB or less.", 413);
     const imageBytes = new Uint8Array(await image.arrayBuffer());
     if (imageMime(imageBytes) !== image.type) throw new Failure("INVALID_IMAGE", "upload", "The file contents do not match its image format.", 415);
-    if (!env.OPENAI_API_KEY?.trim()) throw new Failure("NOT_CONFIGURED", "backend", "The generation service has not been configured.", 503);
-    const visionBase = providerBase(env.OPENAI_BASE_URL); const imageBase = providerBase(env.OPENAI_IMAGE_BASE_URL ?? env.OPENAI_BASE_URL);
-    const visionModel = env.OPENAI_VISION_MODEL?.trim() || "gpt-5.4-mini";
-    const imageModel = env.OPENAI_IMAGE_MODEL?.trim() || "gpt-image-2";
-    const imageKey = env.OPENAI_IMAGE_API_KEY?.trim() || env.OPENAI_API_KEY;
+    const vision = visionProvider(env);
+    const renderer = imageProvider(env);
     const bucket = options.requests ?? requests; const client = request.headers.get("CF-Connecting-IP") ?? "unknown";
     for (const [key, values] of bucket) if (!values.some(t => now() - t < WINDOW_MS)) bucket.delete(key);
     const recent = (bucket.get(client) ?? []).filter(t => now() - t < WINDOW_MS);
@@ -157,28 +265,32 @@ export async function handleGeneration(request: Request, env: GenerationEnv, opt
     if (recent.length >= limit) throw new Failure("RATE_LIMITED", "backend", "Please wait before starting another generation.", 429, true, undefined, Math.max(1, Math.ceil((recent[0] + WINDOW_MS - now()) / 1000)));
     if (bucket.size >= 10000 && !bucket.has(client)) throw new Failure("SERVICE_BUSY", "backend", "The generation service is busy. Please retry shortly.", 503, true);
     recent.push(now()); bucket.set(client, recent);
-    const fetcher = options.fetcher ?? fetch; const visionStart = now();
-    const interpretation = await timed("vision", options.visionTimeoutMs ?? 45000, async signal => parseVision(await upstreamJson(fetcher, `${visionBase}/responses`, {
-      method: "POST", signal, headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ model: visionModel, input: [{ role: "user", content: [{ type: "input_text", text: env.VISION_PROMPT || PROVISIONAL_VISION_PROMPT }, { type: "input_image", image_url: `data:${image.type};base64,${base64(imageBytes)}`, detail: "auto" }] }], text: { format: { type: "json_object" } }, max_output_tokens: 2000, ...(/^gpt-[56](?:[.-]|$)/i.test(visionModel) ? { reasoning: { effort: "low" } } : {}) }),
-    }, "vision", 64 * 1024)), request.signal);
-    const visionMs = now() - visionStart; const generationStart = now();
-    const imageDataUrl = await timed("generation", options.imageTimeoutMs ?? 65000, async signal => {
-      const upload = new FormData(); upload.append("model", imageModel); upload.append("image[]", image, `reference.${image.type === "image/jpeg" ? "jpg" : image.type === "image/png" ? "png" : "webp"}`);
-      upload.append("prompt", generationPrompt(env.BOUQUET_IMAGE_PROMPT || PROVISIONAL_IMAGE_PROMPT, interpretation));
-      upload.append("size", "1024x1024"); upload.append("quality", "medium"); upload.append("output_format", "jpeg");
-      const payload = await upstreamJson(fetcher, `${imageBase}/images/edits`, { method: "POST", signal, headers: { Authorization: `Bearer ${imageKey}` }, body: upload }, "generation", MAX_OUTPUT_BYTES * 1.4) as { data?: Array<{ b64_json?: string; url?: string }> };
-      const result = payload?.data?.[0];
-      if (result?.b64_json) return parseBase64Image(result.b64_json);
-      if (result?.url) {
-        let url: URL; try { url = new URL(result.url); } catch { throw new Failure("IMAGE_INVALID_URL", "generation", "The provider returned an invalid image address."); }
-        if (url.protocol !== "https:" || url.username || url.password || /^(localhost|127\.|\[|0\.|10\.|192\.168\.|169\.254\.)/i.test(url.hostname)) throw new Failure("IMAGE_INVALID_URL", "generation", "The provider returned an unsupported image address.");
-        const response = await fetcher(url.href, { signal, redirect: "error" });
-        if (!response.ok) throw new Failure("IMAGE_DOWNLOAD_FAILED", "generation", "The generated image could not be retrieved.", 502, true, response.status);
-        return parseBase64Image(base64(await limitedBytes(response.body, MAX_OUTPUT_BYTES, "generation")));
-      }
-      throw new Failure("IMAGE_MISSING", "generation", "The image provider returned no image. Please retry.", 502, true);
+    const fetcher = options.fetcher ?? fetch;
+    const referenceDataUrl = `data:${image.type};base64,${base64(imageBytes)}`;
+    const visionStart = now();
+    const interpretation = await timed("vision", options.visionTimeoutMs ?? VISION_TIMEOUT_MS, async signal => {
+      const value = await requestVision(vision, [
+        { type: "input_text", text: env.VISION_PROMPT || PROVISIONAL_VISION_PROMPT },
+        { type: "input_image", image_url: referenceDataUrl, detail: "auto" },
+      ], 2000, signal, fetcher);
+      return parseInterpretation(value);
     }, request.signal);
+    const visionMs = now() - visionStart;
+    const generationStart = now();
+    const prompt = generationPrompt(env.BOUQUET_IMAGE_PROMPT || PROVISIONAL_IMAGE_PROMPT, interpretation);
+    const imageDataUrl = await timed("generation", options.imageTimeoutMs ?? IMAGE_GENERATION_TIMEOUT_MS,
+      signal => requestImage(renderer, image, prompt, signal, { fetcher }), request.signal);
+    if (renderer.kind === "siliconflow") {
+      await timed("generation", BOUQUET_CHECK_TIMEOUT_MS, async signal => {
+        const check = await requestVision(vision, [
+          { type: "input_text", text: BOUQUET_CHECK_PROMPT },
+          { type: "input_image", image_url: imageDataUrl, detail: "auto" },
+        ], 100, signal, fetcher);
+        if (!check || typeof check !== "object" || !("isBouquet" in check) || check.isBouquet !== true) {
+          throw new Failure("IMAGE_NOT_BOUQUET", "generation", "The result did not show a flower bouquet. Please generate again.", 502, true);
+        }
+      }, request.signal);
+    }
     return reply({ requestId: id, imageDataUrl, interpretation, timings: { visionMs, generationMs: now() - generationStart, totalMs: now() - start } });
   } catch (error) {
     const failure = error instanceof Failure ? error : new Failure("INTERNAL_ERROR", "backend", "The generation service could not complete this request.", 500, true);
