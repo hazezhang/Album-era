@@ -8,7 +8,7 @@ const moduleUrl = source => `data:text/javascript;base64,${Buffer.from(source).t
 const contract = moduleUrl(compile(await readFile(new URL("../lib/generation-contract.ts", import.meta.url), "utf8")));
 const prompts = moduleUrl(compile(await readFile(new URL("../worker/generation-prompts.ts", import.meta.url), "utf8")));
 const source = compile(await readFile(new URL("../worker/generation.ts", import.meta.url), "utf8"))
-  .replace('"../lib/generation-contract"', JSON.stringify(contract)).replace('"./generation-prompts"', JSON.stringify(prompts));
+  .replace('"../lib/generation-contract.js"', JSON.stringify(contract)).replace('"./generation-prompts.js"', JSON.stringify(prompts));
 const { handleGeneration } = await import(moduleUrl(source));
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");

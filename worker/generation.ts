@@ -1,5 +1,5 @@
-import { BOUQUET_CHECK_TIMEOUT_MS, IMAGE_GENERATION_TIMEOUT_MS, IMAGE_TYPES, MAX_IMAGE_BYTES, VISION_TIMEOUT_MS, type GenerationStage, type Interpretation } from "../lib/generation-contract";
-import { BOUQUET_CHECK_PROMPT, BOUQUET_NEGATIVE_PROMPT, BOUQUET_SUBJECT, generationPrompt, PROVISIONAL_IMAGE_PROMPT, PROVISIONAL_VISION_PROMPT } from "./generation-prompts";
+import { BOUQUET_CHECK_TIMEOUT_MS, IMAGE_GENERATION_TIMEOUT_MS, IMAGE_TYPES, MAX_IMAGE_BYTES, VISION_TIMEOUT_MS, type GenerationStage, type Interpretation } from "../lib/generation-contract.js";
+import { BOUQUET_CHECK_PROMPT, BOUQUET_NEGATIVE_PROMPT, BOUQUET_SUBJECT, generationPrompt, PROVISIONAL_IMAGE_PROMPT, PROVISIONAL_VISION_PROMPT } from "./generation-prompts.js";
 
 export interface GenerationEnv {
   DEEPSEEK_API_KEY?: string;
