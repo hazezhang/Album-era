@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { GENERATION_REQUEST_TIMEOUT_MS, IMAGE_TYPES, MAX_IMAGE_BYTES, type GenerationFailure, type GenerationResult } from "@/lib/generation-contract";
+import { hasGenerationHealthCheck, waitForGenerationService } from "@/lib/generation-client";
 import { sourceLabel, type SourceType } from "@/lib/source-types";
 import SourceSelector from "./source-selector";
 import VisualReadingPanel from "./visual-reading-panel";
@@ -15,6 +16,7 @@ export default function ImageBouquetDemo({ initialSource = "portrait" }: { initi
   const [file, setFile] = useState<File | null>(null), [preview, setPreview] = useState<string | null>(null);
   const [result, setResult] = useState<GenerationResult | null>(null), [failure, setFailure] = useState<GenerationFailure | null>(null);
   const [busy, setBusy] = useState(false), [displayed, setDisplayed] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [previewReady, setPreviewReady] = useState(false);
   const [elapsed, setElapsed] = useState(0), [retryAfter, setRetryAfter] = useState(0);
   useEffect(() => () => activeRequest.current?.abort(), []);
@@ -49,8 +51,18 @@ export default function ImageBouquetDemo({ initialSource = "portrait" }: { initi
     if (!file || !previewReady || busy || retryAfter > 0 || source === "materials") return;
     setBusy(true); setElapsed(0); setFailure(null); setResult(null); setDisplayed(false);
     const controller = new AbortController(); activeRequest.current = controller;
-    const timer = setTimeout(() => controller.abort(), GENERATION_REQUEST_TIMEOUT_MS);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      if (hasGenerationHealthCheck) {
+        setStarting(true);
+        try { await waitForGenerationService(controller.signal); }
+        catch (error) {
+          if (controller.signal.aborted) return;
+          throw { requestId: "", stage: "backend", code: "BACKEND_START_TIMEOUT", error: error instanceof Error ? error.message : "The generation service could not start.", retryable: true };
+        }
+        finally { setStarting(false); }
+      }
+      timer = setTimeout(() => controller.abort(), GENERATION_REQUEST_TIMEOUT_MS);
       const form = new FormData(); form.append("image", file);
       const response = await fetch(endpoint, { method: "POST", body: form, signal: controller.signal });
       let payload: unknown;
@@ -92,7 +104,7 @@ export default function ImageBouquetDemo({ initialSource = "portrait" }: { initi
         </div>}
       </section>
       <div className="workspace-reading"><VisualReadingPanel description={result?.interpretation.description} pending={busy && !result} />
-        {busy && <p role="status" className="workspace-status">{result ? "Loading generated image…" : "Requesting visual reading and bouquet generation…"} {elapsed}s elapsed.</p>}
+        {busy && <p role="status" className="workspace-status">{starting ? "Starting the generation service…" : result ? "Loading generated image…" : "Requesting visual reading and bouquet generation…"} {elapsed}s elapsed.</p>}
         {failure && <div role="alert" className="workspace-error"><strong>{labels[failure.stage] ?? "Server"} error</strong><p>{failure.error}</p><small>{failure.code}{failure.requestId ? ` · Reference ${failure.requestId}` : ""}</small></div>}
       </div>
     </div>

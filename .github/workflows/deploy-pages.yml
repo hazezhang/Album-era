@@ -27,7 +27,8 @@ jobs:
       - run: npx next build
         env:
           NEXT_PUBLIC_BASE_PATH: /Album-era
-          NEXT_PUBLIC_GENERATION_API_URL: https://album-era.hazellfish-z.chatgpt.site/api/generate
+          NEXT_PUBLIC_GENERATION_API_URL: https://album-era-bouquet-api.onrender.com/api/generate
+          NEXT_PUBLIC_GENERATION_HEALTH_URL: https://album-era-bouquet-api.onrender.com/health
       - uses: actions/upload-pages-artifact@v3
         with:
           path: out

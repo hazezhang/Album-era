@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { ArrowDown, Check, Download, Flower2, ImagePlus, RotateCcw, Sparkles } from "lucide-react";
 import { Carousel, CarouselContent, CarouselItem, CarouselNext, CarouselPrevious } from "@/components/ui/carousel";
+import { waitForGenerationService } from "@/lib/generation-client";
 
 type Mode = "fresh" | "preserved";
 type StyleId = "time" | "cherry" | "heavy" | "moss";
@@ -40,6 +41,7 @@ const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH ?? "";
 const GENERATION_API_BASE = (process.env.NEXT_PUBLIC_GENERATION_API_URL ?? BASE_PATH).replace(/\/api\/generate$/, "").replace(/\/$/, "");
 
 async function postGenerationPhase<T>(phase: "analyse" | "render" | "qa", form: FormData) {
+  if (phase === "analyse") await waitForGenerationService();
   const response = await fetch(`${GENERATION_API_BASE}/api/${phase}`, { method: "POST", body: form });
   const payload = await response.json().catch(() => ({})) as T & { error?: string };
   if (!response.ok) throw new Error(payload.error || `${phase} failed.`);

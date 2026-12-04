@@ -13,7 +13,12 @@ const generationEnv = { DEEPSEEK_API_KEY, SILICONFLOW_API_KEY, GENERATION_RATE_L
 async function respond(incoming: IncomingMessage, outgoing: ServerResponse) {
   const url = new URL(incoming.url ?? "/", "http://localhost");
   if (url.pathname === "/health" && incoming.method === "GET") {
-    outgoing.writeHead(200, { "Content-Type": "application/json" }).end('{"ok":true}');
+    const ready = Boolean(DEEPSEEK_API_KEY?.trim() && SILICONFLOW_API_KEY?.trim());
+    outgoing.writeHead(ready ? 200 : 503, {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "no-store",
+    }).end(JSON.stringify({ ok: ready }));
     return;
   }
 

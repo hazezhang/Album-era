@@ -20,16 +20,20 @@ Runtime art direction lives in [`docs/BOUQUET_AESTHETIC_RUNTIME.md`](docs/BOUQUE
 
 DeepSeek `deepseek-flash` handles source-image analysis and visual QA. SiliconFlow
 `Kwai-Kolors/Kolors` renders the bouquet from the botanical design prompt. The
-source image is sent to DeepSeek for analysis. The Worker downloads the result
+source image is sent to DeepSeek for analysis. The API downloads the result
 and uses DeepSeek to check that it shows a bouquet on the main upload flow.
 
 For local development, copy [`.env.example`](.env.example) to `.dev.vars` and fill
 in `DEEPSEEK_API_KEY` and `SILICONFLOW_API_KEY`, then run `npm run dev`. For
-production, add the same two names as runtime secrets on the Cloudflare Worker
-that serves the API. A separate GitHub Pages frontend uses that Worker for
-generation. Keep the keys out of `NEXT_PUBLIC_*` variables.
+production, the GitHub Pages frontend calls the Render API. Its build command is
+`npm ci --include=dev && npm run build:api`, and its start command is
+`npm run start:api`. Set `DEEPSEEK_API_KEY` and `SILICONFLOW_API_KEY` in the
+server runtime environment. Keep the keys out of `NEXT_PUBLIC_*` variables.
 
-For a separately hosted static frontend, build with `NEXT_PUBLIC_GENERATION_API_URL` set to the absolute Worker endpoint. The endpoint currently allows the GitHub Pages origin and local development origins through CORS.
+The Pages workflow sets `NEXT_PUBLIC_GENERATION_API_URL` to the public generation
+endpoint and uses `NEXT_PUBLIC_GENERATION_HEALTH_URL` to wait for Render to start
+after an idle period. The API accepts the GitHub Pages and local development
+origins through CORS.
 
 ## Development
 
